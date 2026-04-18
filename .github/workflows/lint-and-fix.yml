@@ -1,0 +1,264 @@
+name: 🔍 Lint & Auto-Fix Notebooks
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Triggers
+# ─────────────────────────────────────────────────────────────────────────────
+on:
+  # Run on every PR that touches notebooks or Python files
+  pull_request:
+    paths:
+      - "**/*.ipynb"
+      - "**/*.py"
+      - "scripts/**"
+
+  # Allow manual runs for a specific lesson or glob
+  workflow_dispatch:
+    inputs:
+      lesson_glob:
+        description: "Notebook glob to lint (e.g. 04-tool-use/**/*.ipynb)"
+        required: false
+        default: "**/*.ipynb"
+      auto_fix_pr:
+        description: "Open a PR with auto-fixes? (requires GITHUB_TOKEN write permission)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Permissions
+# ─────────────────────────────────────────────────────────────────────────────
+permissions:
+  contents: write
+  pull-requests: write
+  checks: write
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Jobs
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+
+  # ───────────────────────────────────────────────────
+  # Job 1 — Lint Python files with flake8 / pyflakes
+  # ───────────────────────────────────────────────────
+  lint-python:
+    name: 🐍 Lint Python Files
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install linting tools
+        run: pip install flake8 pyflakes --quiet
+
+      - name: Lint scripts/ directory
+        run: |
+          echo "## Python Lint Results" >> "$GITHUB_STEP_SUMMARY"
+          if flake8 scripts/ \
+              --max-line-length=120 \
+              --extend-ignore=E203,W503 \
+              --exclude=__pycache__,.git \
+              --format='%(path)s:%(row)d:%(col)d: %(code)s %(text)s' \
+              2>&1 | tee /tmp/flake8_output.txt; then
+            echo "✅ No lint errors found in scripts/" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### ⚠️ Lint Warnings" >> "$GITHUB_STEP_SUMMARY"
+            echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+            cat /tmp/flake8_output.txt >> "$GITHUB_STEP_SUMMARY"
+            echo "\`\`\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Lint issues found — see step summary for details."
+            # Do NOT fail the build; this is an educational repo
+          fi
+
+  # ───────────────────────────────────────────────────
+  # Job 2 — Scan notebooks for common errors
+  # ───────────────────────────────────────────────────
+  scan-notebooks:
+    name: 📓 Scan Notebooks for Errors
+    runs-on: ubuntu-latest
+    outputs:
+      fixes_applied: ${{ steps.scan.outputs.fixes_applied }}
+      branch_name:   ${{ steps.scan.outputs.branch_name }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Resolve notebook glob
+        id: glob
+        run: |
+          GLOB="${{ inputs.lesson_glob }}"
+          if [ -z "$GLOB" ]; then GLOB="**/*.ipynb"; fi
+          echo "glob=$GLOB" >> "$GITHUB_OUTPUT"
+
+      - name: Dry-run scan (count errors without committing)
+        id: scan
+        run: |
+          # Create a temp branch to apply fixes without altering the current branch
+          TS=$(date +%Y%m%d%H%M%S)
+          FIX_BRANCH="auto-fix/notebook-errors-${TS}"
+          git checkout -b "$FIX_BRANCH"
+
+          FIXES=$(python scripts/pr_automation.py fix --glob "${{ steps.glob.outputs.glob }}" 2>&1 || true)
+          echo "$FIXES"
+
+          COUNT=$(echo "$FIXES" | grep -oP "Total fixes committed: \K\d+" || echo "0")
+          echo "fixes_applied=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "branch_name=$FIX_BRANCH" >> "$GITHUB_OUTPUT"
+
+          echo "## Notebook Scan Results" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$COUNT" = "0" ]; then
+            echo "✅ No notebook errors found." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "🔧 **$COUNT fix(es) applied** across notebook(s)." >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "See the \`auto-fix/\` branch for details." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Push fix branch (if fixes found and auto_fix_pr enabled)
+        if: |
+          steps.scan.outputs.fixes_applied != '0' &&
+          (inputs.auto_fix_pr == 'true' || github.event_name == 'schedule')
+        run: git push -u origin "${{ steps.scan.outputs.branch_name }}"
+
+      - name: Open auto-fix PR (if fixes applied and auto_fix_pr enabled)
+        if: |
+          steps.scan.outputs.fixes_applied != '0' &&
+          (inputs.auto_fix_pr == 'true' || github.event_name == 'schedule')
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fixCount = '${{ steps.scan.outputs.fixes_applied }}';
+            const branch   = '${{ steps.scan.outputs.branch_name }}';
+            const today    = new Date().toISOString().slice(0, 10);
+
+            const pr = await github.rest.pulls.create({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              title: `[Auto-fix] ${fixCount} notebook error(s) — ${today}`,
+              head:  branch,
+              base:  'main',
+              body: [
+                '## Auto-Fix Summary',
+                '',
+                `🔧 **${fixCount} error(s) automatically fixed** in Jupyter notebooks.`,
+                '',
+                '### Fixes Applied',
+                '- `except:` → `except Exception:`',
+                '- Python 2 `print` statements → `print()` calls',
+                '- `os.environ[KEY]` → `os.environ.get(KEY, "")`',
+                '',
+                '### Review Notes',
+                '- Review each diff carefully before merging.',
+                '- All changes are mechanical; no logic was altered.',
+                '',
+                '---',
+                `🤖 Auto-generated by \`lint-and-fix.yml\` on ${today}`,
+              ].join('\n'),
+              draft: false,
+            });
+
+            await github.rest.issues.addLabels({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: pr.data.number,
+              labels: ['needs-review', 'automated-pr', 'bug-fix'],
+            });
+
+            core.summary.addRaw(`\n✅ Auto-fix PR created: [#${pr.data.number}](${pr.data.html_url})\n`);
+            await core.summary.write();
+
+  # ───────────────────────────────────────────────────
+  # Job 3 — Validate notebook JSON structure
+  # ───────────────────────────────────────────────────
+  validate-notebook-json:
+    name: ✅ Validate Notebook JSON
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate all notebooks parse as valid JSON
+        run: |
+          python3 - <<'EOF'
+          import json, sys
+          from pathlib import Path
+
+          errors = []
+          notebooks = [
+              p for p in Path(".").rglob("*.ipynb")
+              if ".git" not in p.parts and "node_modules" not in p.parts
+          ]
+
+          for nb in sorted(notebooks):
+              try:
+                  json.loads(nb.read_text(encoding="utf-8"))
+              except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                  errors.append(f"  ❌ {nb}: {exc}")
+
+          if errors:
+              print(f"Found {len(errors)} invalid notebook(s):\n")
+              for e in errors:
+                  print(e)
+              sys.exit(1)
+          else:
+              print(f"✅ All {len(notebooks)} notebook(s) are valid JSON.")
+          EOF
+
+  # ───────────────────────────────────────────────────
+  # Job 4 — Summary
+  # ───────────────────────────────────────────────────
+  lint-summary:
+    name: 📋 Lint Summary
+    needs: [lint-python, scan-notebooks, validate-notebook-json]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Write overall summary
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const results = {
+              'lint-python':             '${{ needs.lint-python.result }}',
+              'scan-notebooks':          '${{ needs.scan-notebooks.result }}',
+              'validate-notebook-json':  '${{ needs.validate-notebook-json.result }}',
+            };
+            const icon = r => r === 'success' ? '✅' : r === 'skipped' ? '⏭️' : '❌';
+
+            await core.summary
+              .addHeading('🔍 Lint & Fix Summary')
+              .addTable([
+                [{data: 'Check', header: true}, {data: 'Result', header: true}],
+                ...Object.entries(results).map(([k, v]) => [k, `${icon(v)} ${v}`])
+              ])
+              .addRaw(`\n**Notebook fixes applied:** ${{ needs.scan-notebooks.outputs.fixes_applied || '0' }}\n`)
+              .write();

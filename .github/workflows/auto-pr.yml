@@ -1,0 +1,452 @@
+name: 🤖 Automated Pull Request — Create Function / Fix Errors / Open PR
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Triggers
+# ─────────────────────────────────────────────────────────────────────────────
+on:
+  # Manual trigger with configurable inputs
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to automate?"
+        required: true
+        default: "pipeline"
+        type: choice
+        options:
+          - pipeline         # Full end-to-end: branch + function + fix + PR
+          - create-branch    # Only create a new feature branch
+          - add-function     # Only scaffold a new function file
+          - fix-errors       # Only scan & fix notebook errors
+          - open-pr          # Only push branch + open PR
+
+      branch_name:
+        description: "Feature branch name (used when action includes branch creation)"
+        required: false
+        default: "automated-feature"
+
+      function_name:
+        description: "New function name (snake_case, e.g. validate_agent_config)"
+        required: false
+        default: "new_agent_utility"
+
+      function_description:
+        description: "Short description / docstring for the new function"
+        required: false
+        default: "Utility function for AI agent operations."
+
+      pr_title:
+        description: "Pull request title"
+        required: false
+        default: "[Automated] Add new function and fix errors"
+
+      pr_body:
+        description: "Pull request description (Markdown)"
+        required: false
+        default: |
+          ## Summary
+          - 🌿 New feature branch created automatically
+          - ✨ New utility function scaffolded
+          - 🔧 Common notebook errors auto-fixed
+
+          ## Changes
+          - Added new Python utility function
+          - Fixed common coding patterns in Jupyter notebooks
+
+          ## Checklist
+          - [x] Branch created from `main`
+          - [x] Function file scaffolded with docstring
+          - [x] Notebook auto-fixes applied
+
+          ---
+          🤖 This PR was created automatically by the `auto-pr.yml` workflow.
+
+      draft_pr:
+        description: "Open PR as draft?"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+      labels:
+        description: "Comma-separated labels to apply to the PR"
+        required: false
+        default: "needs-review,automated-pr"
+
+      notebook_glob:
+        description: "Glob pattern for notebooks to scan (fix-errors mode)"
+        required: false
+        default: "**/*.ipynb"
+
+  # Auto-trigger when a new label 'auto-pr' is added to any issue
+  issues:
+    types: [labeled]
+
+  # Auto-trigger on schedule: weekly check for notebook errors (Sundays 02:00 UTC)
+  schedule:
+    - cron: "0 2 * * 0"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Permissions
+# ─────────────────────────────────────────────────────────────────────────────
+permissions:
+  contents: write        # push commits & branches
+  pull-requests: write   # create & label PRs
+  issues: write          # comment on issues
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Global environment
+# ─────────────────────────────────────────────────────────────────────────────
+env:
+  PYTHON_VERSION: "3.12"
+  BASE_BRANCH: "main"
+  GITHUB_OWNER: ${{ github.repository_owner }}
+  GITHUB_REPO: ${{ github.event.repository.name }}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Jobs
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+
+  # ───────────────────────────────────────────────────
+  # Job 1 — Determine context (dispatch vs label vs schedule)
+  # ───────────────────────────────────────────────────
+  determine-context:
+    name: 🔍 Determine Automation Context
+    runs-on: ubuntu-latest
+    outputs:
+      action:           ${{ steps.ctx.outputs.action }}
+      branch_name:      ${{ steps.ctx.outputs.branch_name }}
+      function_name:    ${{ steps.ctx.outputs.function_name }}
+      function_desc:    ${{ steps.ctx.outputs.function_desc }}
+      pr_title:         ${{ steps.ctx.outputs.pr_title }}
+      pr_body:          ${{ steps.ctx.outputs.pr_body }}
+      draft_pr:         ${{ steps.ctx.outputs.draft_pr }}
+      labels:           ${{ steps.ctx.outputs.labels }}
+      notebook_glob:    ${{ steps.ctx.outputs.notebook_glob }}
+      should_run:       ${{ steps.ctx.outputs.should_run }}
+
+    steps:
+      - name: Resolve inputs based on trigger type
+        id: ctx
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const event = context.eventName;
+            let action       = 'pipeline';
+            let branch_name  = 'automated-feature';
+            let func_name    = 'new_agent_utility';
+            let func_desc    = 'Utility function for AI agent operations.';
+            let pr_title     = '[Automated] Add new function and fix errors';
+            let pr_body      = '🤖 Automated PR from workflow.';
+            let draft_pr     = 'false';
+            let labels       = 'needs-review,automated-pr';
+            let nb_glob      = '**/*.ipynb';
+            let should_run   = 'true';
+
+            if (event === 'workflow_dispatch') {
+              action      = '${{ inputs.action }}';
+              branch_name = '${{ inputs.branch_name }}';
+              func_name   = '${{ inputs.function_name }}';
+              func_desc   = '${{ inputs.function_description }}';
+              pr_title    = '${{ inputs.pr_title }}';
+              pr_body     = `${{ inputs.pr_body }}`;
+              draft_pr    = '${{ inputs.draft_pr }}';
+              labels      = '${{ inputs.labels }}';
+              nb_glob     = '${{ inputs.notebook_glob }}';
+
+            } else if (event === 'issues') {
+              const label = context.payload.label?.name || '';
+              if (label !== 'auto-pr') {
+                should_run = 'false';
+              } else {
+                const issueTitle = context.payload.issue?.title || 'Auto feature';
+                action      = 'fix-errors';
+                branch_name = `issue-${context.payload.issue.number}-auto-fix`;
+                pr_title    = `[Auto-fix] ${issueTitle}`;
+                pr_body     = `Closes #${context.payload.issue.number}\n\n🤖 Auto-fix triggered by label on issue #${context.payload.issue.number}.`;
+                labels      = 'needs-review,automated-pr,bug-fix';
+              }
+
+            } else if (event === 'schedule') {
+              action      = 'fix-errors';
+              branch_name = `scheduled-nb-fix-${new Date().toISOString().slice(0,10)}`;
+              pr_title    = `[Scheduled] Weekly notebook error fix ${new Date().toISOString().slice(0,10)}`;
+              pr_body     = '🤖 Weekly automated notebook scan and fix.\n\nTriggered by schedule.';
+              labels      = 'needs-review,automated-pr,maintenance';
+            }
+
+            core.setOutput('action',        action);
+            core.setOutput('branch_name',   branch_name);
+            core.setOutput('function_name', func_name);
+            core.setOutput('function_desc', func_desc);
+            core.setOutput('pr_title',      pr_title);
+            core.setOutput('pr_body',       pr_body);
+            core.setOutput('draft_pr',      draft_pr);
+            core.setOutput('labels',        labels);
+            core.setOutput('notebook_glob', nb_glob);
+            core.setOutput('should_run',    should_run);
+
+  # ───────────────────────────────────────────────────
+  # Job 2 — Create branch
+  # ───────────────────────────────────────────────────
+  create-branch:
+    name: 🌿 Create Feature Branch
+    needs: determine-context
+    if: |
+      needs.determine-context.outputs.should_run == 'true' &&
+      (needs.determine-context.outputs.action == 'create-branch' ||
+       needs.determine-context.outputs.action == 'pipeline')
+    runs-on: ubuntu-latest
+    outputs:
+      actual_branch: ${{ steps.create.outputs.actual_branch }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Create branch via pr_automation.py
+        id: create
+        env:
+          BRANCH_NAME: ${{ needs.determine-context.outputs.branch_name }}
+        run: |
+          python scripts/pr_automation.py branch "$BRANCH_NAME" --base "$BASE_BRANCH"
+          # Derive the actual branch name from the running branch
+          ACTUAL=$(git branch --show-current)
+          echo "actual_branch=$ACTUAL" >> "$GITHUB_OUTPUT"
+
+      - name: Push empty initial commit so other jobs can check it out
+        run: |
+          git commit --allow-empty -m "chore: init automated branch"
+          git push -u origin "$(git branch --show-current)"
+
+  # ───────────────────────────────────────────────────
+  # Job 3 — Add new function
+  # ───────────────────────────────────────────────────
+  add-function:
+    name: ✨ Scaffold New Function
+    needs: [determine-context, create-branch]
+    if: |
+      always() &&
+      needs.determine-context.outputs.should_run == 'true' &&
+      (needs.determine-context.outputs.action == 'add-function' ||
+       needs.determine-context.outputs.action == 'pipeline') &&
+      (needs.create-branch.result == 'success' || needs.create-branch.result == 'skipped')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve working branch
+        id: branch
+        run: |
+          if [ "${{ needs.create-branch.outputs.actual_branch }}" != "" ]; then
+            echo "branch=${{ needs.create-branch.outputs.actual_branch }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "branch=${{ needs.determine-context.outputs.branch_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout working branch
+        uses: actions/checkout@v4
+        with:
+          ref:   ${{ steps.branch.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Scaffold function
+        env:
+          FUNC_NAME: ${{ needs.determine-context.outputs.function_name }}
+          FUNC_DESC: ${{ needs.determine-context.outputs.function_desc }}
+        run: |
+          python scripts/pr_automation.py function "$FUNC_NAME" "$FUNC_DESC"
+
+      - name: Push changes
+        run: git push origin "$(git branch --show-current)"
+
+  # ───────────────────────────────────────────────────
+  # Job 4 — Fix notebook errors
+  # ───────────────────────────────────────────────────
+  fix-errors:
+    name: 🔧 Fix Notebook Errors
+    needs: [determine-context, create-branch, add-function]
+    if: |
+      always() &&
+      needs.determine-context.outputs.should_run == 'true' &&
+      (needs.determine-context.outputs.action == 'fix-errors' ||
+       needs.determine-context.outputs.action == 'pipeline') &&
+      (needs.create-branch.result == 'success' || needs.create-branch.result == 'skipped') &&
+      (needs.add-function.result == 'success'  || needs.add-function.result  == 'skipped')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve working branch
+        id: branch
+        run: |
+          if [ "${{ needs.create-branch.outputs.actual_branch }}" != "" ]; then
+            echo "branch=${{ needs.create-branch.outputs.actual_branch }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "branch=${{ needs.determine-context.outputs.branch_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout working branch
+        uses: actions/checkout@v4
+        with:
+          ref:   ${{ steps.branch.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Run notebook error fixer
+        env:
+          NB_GLOB: ${{ needs.determine-context.outputs.notebook_glob }}
+        run: |
+          python scripts/pr_automation.py fix --glob "$NB_GLOB"
+
+      - name: Push fixes (if any)
+        run: |
+          git push origin "$(git branch --show-current)" || true
+
+  # ───────────────────────────────────────────────────
+  # Job 5 — Open Pull Request
+  # ───────────────────────────────────────────────────
+  open-pr:
+    name: 🚀 Open Pull Request
+    needs: [determine-context, create-branch, add-function, fix-errors]
+    if: |
+      always() &&
+      needs.determine-context.outputs.should_run == 'true' &&
+      (needs.determine-context.outputs.action == 'open-pr' ||
+       needs.determine-context.outputs.action == 'pipeline' ||
+       needs.determine-context.outputs.action == 'fix-errors') &&
+      (needs.create-branch.result == 'success' || needs.create-branch.result == 'skipped') &&
+      (needs.add-function.result  == 'success' || needs.add-function.result  == 'skipped') &&
+      (needs.fix-errors.result    == 'success' || needs.fix-errors.result    == 'skipped')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Resolve working branch
+        id: branch
+        run: |
+          if [ "${{ needs.create-branch.outputs.actual_branch }}" != "" ]; then
+            echo "branch=${{ needs.create-branch.outputs.actual_branch }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "branch=${{ needs.determine-context.outputs.branch_name }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout working branch
+        uses: actions/checkout@v4
+        with:
+          ref:   ${{ steps.branch.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Open PR via pr_automation.py
+        id: pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_BRANCH:  ${{ steps.branch.outputs.branch }}
+          PR_TITLE:   ${{ needs.determine-context.outputs.pr_title }}
+          PR_BODY:    ${{ needs.determine-context.outputs.pr_body }}
+          DRAFT_PR:   ${{ needs.determine-context.outputs.draft_pr }}
+          PR_LABELS:  ${{ needs.determine-context.outputs.labels }}
+        run: |
+          DRAFT_FLAG=""
+          if [ "$DRAFT_PR" = "true" ]; then DRAFT_FLAG="--draft"; fi
+
+          LABEL_ARGS=""
+          IFS=',' read -ra LBLS <<< "$PR_LABELS"
+          for lbl in "${LBLS[@]}"; do
+            LABEL_ARGS="$LABEL_ARGS $lbl"
+          done
+
+          python scripts/pr_automation.py pr \
+            "$PR_BRANCH" \
+            "$PR_TITLE" \
+            "$PR_BODY" \
+            --base "$BASE_BRANCH" \
+            $DRAFT_FLAG \
+            --labels $LABEL_ARGS
+
+      - name: Comment on triggering issue (if applicable)
+        if: github.event_name == 'issues'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo:  context.repo.repo,
+              issue_number: context.payload.issue.number,
+              body: '🤖 An automated PR has been created to address this issue. Please review it above.'
+            });
+
+  # ───────────────────────────────────────────────────
+  # Job 6 — Summary
+  # ───────────────────────────────────────────────────
+  summary:
+    name: 📋 Automation Summary
+    needs: [determine-context, create-branch, add-function, fix-errors, open-pr]
+    if: always() && needs.determine-context.outputs.should_run == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Write job summary
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const results = {
+              'determine-context': '${{ needs.determine-context.result }}',
+              'create-branch':     '${{ needs.create-branch.result }}',
+              'add-function':      '${{ needs.add-function.result }}',
+              'fix-errors':        '${{ needs.fix-errors.result }}',
+              'open-pr':           '${{ needs.open-pr.result }}',
+            };
+            const icon = r => r === 'success' ? '✅' : r === 'skipped' ? '⏭️' : '❌';
+            const rows = Object.entries(results)
+              .map(([job, res]) => `| ${job} | ${icon(res)} ${res} |`)
+              .join('\n');
+
+            await core.summary
+              .addHeading('🤖 PR Automation Summary')
+              .addTable([
+                [{data: 'Job', header: true}, {data: 'Result', header: true}],
+                ...Object.entries(results).map(([job, res]) => [job, `${icon(res)} ${res}`])
+              ])
+              .addRaw(`\n**Action:** \`${{ needs.determine-context.outputs.action }}\`\n`)
+              .addRaw(`**Branch:** \`${{ needs.determine-context.outputs.branch_name }}\`\n`)
+              .write();
